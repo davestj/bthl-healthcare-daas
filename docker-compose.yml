@@ -1,0 +1,224 @@
+# ================================================================================
+# BTHL Healthcare DaaS - Docker Compose Configuration
+# File: docker-compose.yml
+# 
+# Description: Complete containerized deployment with all services
+# Usage: docker-compose up -d
+# ================================================================================
+
+version: '3.9'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: bthl-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: bthl_user
+      POSTGRES_PASSWORD: bthl_password
+      POSTGRES_DB: bthl_healthcare
+      POSTGRES_INITDB_ARGS: "-E UTF8"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./certs/postgresql-server.crt:/var/lib/postgresql/server.crt:ro
+      - ./certs/postgresql-server.key:/var/lib/postgresql/server.key:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - bthl-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bthl_user -d bthl_healthcare"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: bthl-redis
+    restart: always
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - bthl-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Main Processing Service
+  processor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: processor
+    container_name: bthl-processor
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - PYTHONUNBUFFERED=1
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=bthl_healthcare
+      - DB_USER=bthl_user
+      - DB_PASSWORD=bthl_password
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./templates:/app/templates
+      - ./db-config.yaml:/app/db-config.yaml:ro
+    networks:
+      - bthl-network
+    command: python bthl-daas-service-manager.py --mode=all
+
+  # Web Dashboard
+  web-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dashboard
+    container_name: bthl-dashboard
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - PYTHONUNBUFFERED=1
+      - FLASK_ENV=production
+      - DB_HOST=postgres
+      - REDIS_HOST=redis
+      - SSL_ENABLED=true
+    volumes:
+      - ./certs:/app/certs:ro
+      - ./logs:/app/logs
+      - ./db-config.yaml:/app/db-config.yaml:ro
+    ports:
+      - "8266:8266"
+      - "8267:8267"  # HTTPS port
+    networks:
+      - bthl-network
+    command: python bthl-daas-web-dashboard-v2.py --ssl --port=8266
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: bthl-nginx
+    restart: always
+    depends_on:
+      - web-dashboard
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+      - ./static:/usr/share/nginx/html/static:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - bthl-network
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Grafana Monitoring
+  grafana:
+    image: grafana/grafana:latest
+    container_name: bthl-grafana
+    restart: always
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=bthl_grafana_2024
+      - GF_SERVER_ROOT_URL=http://localhost:3000
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - bthl-network
+
+  # Prometheus Metrics
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: bthl-prometheus
+    restart: always
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    ports:
+      - "9090:9090"
+    networks:
+      - bthl-network
+
+  # File Watcher Service (for development)
+  file-watcher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: watcher
+    container_name: bthl-file-watcher
+    restart: always
+    volumes:
+      - ./data/incoming:/watch:ro
+      - ./data/processed:/processed
+      - ./data/errors:/errors
+      - ./logs:/app/logs
+    networks:
+      - bthl-network
+    command: python bthl-daas-service-manager.py --mode=monitor
+
+  # Backup Service
+  backup:
+    image: postgres:16-alpine
+    container_name: bthl-backup
+    depends_on:
+      - postgres
+    environment:
+      PGPASSWORD: bthl_password
+    volumes:
+      - ./backups:/backups
+    networks:
+      - bthl-network
+    command: >
+      sh -c "while true; do
+        pg_dump -h postgres -U bthl_user -d bthl_healthcare -f /backups/backup_$$(date +%Y%m%d_%H%M%S).sql;
+        find /backups -name 'backup_*.sql' -mtime +7 -delete;
+        sleep 86400;
+      done"
+
+networks:
+  bthl-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  grafana_data:
+    driver: local
+  prometheus_data:
+    driver: local
