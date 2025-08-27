@@ -1,0 +1,339 @@
+# BTHL Healthcare DaaS Configuration File
+# Version: 1.0.0
+# 
+# This configuration file controls all aspects of the BTHL Healthcare DaaS system
+# Including database connections, processing settings, and Apache Airflow DAG compatibility
+
+# Database Configuration
+database:
+  # PostgreSQL connection settings
+  host: localhost
+  port: 5432
+  database: bthl_healthcare
+  username: bthl_user
+  password: bthl_password
+  
+  # Connection pool settings
+  pool:
+    min_connections: 2
+    max_connections: 10
+    connection_timeout: 30
+  
+  # SSL settings
+  ssl:
+    enabled: false
+    cert_path: /path/to/cert.pem
+    key_path: /path/to/key.pem
+    ca_path: /path/to/ca.pem
+
+# ODBC Configuration (Windows)
+odbc:
+  driver: "PostgreSQL Unicode"
+  # Alternative drivers
+  drivers:
+    windows:
+      - "PostgreSQL Unicode"
+      - "PostgreSQL ODBC Driver(UNICODE)"
+      - "PostgreSQL ODBC Driver(ANSI)"
+    linux:
+      - "PostgreSQL"
+      - "PostgreSQL Unicode"
+  
+  # Connection string template
+  connection_string: "Driver={driver};Server={host};Port={port};Database={database};Uid={username};Pwd={password};"
+  
+  # DSN configuration
+  dsn:
+    name: "BTHL_Healthcare_DSN"
+    description: "BTHL Healthcare DaaS PostgreSQL Connection"
+
+# Processing Configuration
+processing:
+  # Batch processing settings
+  batch_size: 1000
+  transaction_size: 5000
+  max_workers: 4
+  
+  # File encoding
+  encoding: utf-8
+  
+  # Error handling
+  max_errors: 100
+  continue_on_error: true
+  
+  # Memory management
+  chunk_size: 10000
+  low_memory_mode: false
+
+# Data Ingestion Configuration
+ingestion:
+  # Directory monitoring
+  watch_directory: "./data/incoming"
+  processed_directory: "./data/processed"
+  error_directory: "./data/errors"
+  
+  # File patterns
+  file_patterns:
+    - "*.xlsx"
+    - "*.xls"
+    - "*.csv"
+  
+  # Polling settings
+  poll_interval: 60  # seconds
+  
+  # Auto-processing
+  auto_process: true
+  delete_after_processing: false
+  archive_processed: true
+
+# Spreadsheet Templates Configuration
+templates:
+  directory: "./templates"
+  
+  # Default template definitions
+  healthcare_invoice:
+    columns:
+      - name: invoice_number
+        type: string
+        required: true
+      - name: invoice_date
+        type: date
+        required: true
+      - name: patient_id
+        type: string
+        required: true
+      - name: patient_name
+        type: string
+        required: true
+      - name: charge_amount
+        type: decimal
+        required: true
+      - name: insurance_payment
+        type: decimal
+        required: true
+      - name: patient_responsibility
+        type: decimal
+        required: true
+      - name: claim_status
+        type: string
+        required: true
+    
+    # Validation rules
+    validation:
+      date_format: "%Y-%m-%d"
+      decimal_precision: 2
+      max_string_length: 255
+
+# Apache Airflow DAG Configuration
+airflow:
+  enabled: false
+  
+  # DAG settings
+  dag:
+    dag_id: "bthl_healthcare_daas"
+    description: "BTHL Healthcare DaaS Data Processing Pipeline"
+    schedule_interval: "0 */6 * * *"  # Every 6 hours
+    start_date: "2024-01-01"
+    catchup: false
+    tags:
+      - healthcare
+      - data-processing
+      - bthl
+  
+  # Task configuration
+  tasks:
+    - task_id: "scan_incoming_files"
+      operator: "PythonOperator"
+      python_callable: "scan_directory"
+      retries: 3
+      retry_delay: 5
+    
+    - task_id: "process_spreadsheets"
+      operator: "PythonOperator"
+      python_callable: "process_files"
+      retries: 2
+      retry_delay: 10
+    
+    - task_id: "import_to_postgres"
+      operator: "PostgresOperator"
+      sql: "sql/import_data.sql"
+      retries: 1
+      retry_delay: 30
+    
+    - task_id: "generate_reports"
+      operator: "PythonOperator"
+      python_callable: "generate_reports"
+      retries: 1
+      retry_delay: 5
+  
+  # Dependencies
+  dependencies:
+    - "scan_incoming_files >> process_spreadsheets"
+    - "process_spreadsheets >> import_to_postgres"
+    - "import_to_postgres >> generate_reports"
+
+# Logging Configuration
+logging:
+  level: INFO  # DEBUG, INFO, WARNING, ERROR, CRITICAL
+  file: "./logs/bthl-daas.log"
+  
+  # Rotation settings
+  rotation:
+    enabled: true
+    max_bytes: 10485760  # 10MB
+    backup_count: 5
+  
+  # Format
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  date_format: "%Y-%m-%d %H:%M:%S"
+
+# Web Dashboard Configuration
+web_dashboard:
+  enabled: true
+  host: "0.0.0.0"
+  port: 8266
+  
+  # Security settings
+  secret_key: "bthl-healthcare-daas-secret-key-change-this-in-production"
+  debug: false
+  
+  # Session configuration
+  session:
+    timeout: 3600  # seconds
+    cookie_secure: false
+    cookie_httponly: true
+  
+  # Authentication
+  auth:
+    enabled: true
+    username: "admin"
+    password: "bthl_admin_2024"  # Change in production!
+    
+  # API settings
+  api:
+    enabled: true
+    rate_limit: 100  # requests per minute
+    cors_enabled: false
+    allowed_origins:
+      - "http://localhost:8266"
+
+# Service Configuration
+service:
+  # Windows Service
+  windows:
+    name: "BTHLHealthcareDaaS"
+    display_name: "BTHL Healthcare DaaS Service"
+    description: "BTHL Healthcare Data as a Service Processing Engine"
+    startup_type: "auto"  # auto, manual, disabled
+    
+  # Linux Systemd Service
+  linux:
+    name: "bthl-healthcare-daas"
+    description: "BTHL Healthcare DaaS Service"
+    user: "bthl"
+    group: "bthl"
+    restart: "always"
+    restart_sec: 10
+
+# Report Configuration
+reports:
+  output_directory: "./data/reports"
+  
+  # Report types
+  types:
+    - daily_summary
+    - weekly_analytics
+    - monthly_billing
+    - error_report
+  
+  # Format options
+  formats:
+    - pdf
+    - xlsx
+    - html
+    - json
+  
+  # Email settings
+  email:
+    enabled: false
+    smtp_server: "smtp.gmail.com"
+    smtp_port: 587
+    use_tls: true
+    username: "bthl.reports@example.com"
+    password: "email_password"
+    recipients:
+      - "admin@bthlcorp.com"
+
+# Data Retention Configuration
+retention:
+  # Days to keep data
+  processed_files: 90
+  error_files: 180
+  logs: 30
+  reports: 365
+  
+  # Archive settings
+  archive:
+    enabled: true
+    directory: "./archive"
+    compress: true
+    compression_level: 6
+
+# Performance Tuning
+performance:
+  # Parallel processing
+  parallel_processing: true
+  max_parallel_files: 4
+  
+  # Memory settings
+  max_memory_usage: "2GB"
+  
+  # Cache settings
+  cache:
+    enabled: true
+    size: "512MB"
+    ttl: 3600  # seconds
+
+# Notification Configuration
+notifications:
+  # Slack integration
+  slack:
+    enabled: false
+    webhook_url: "https://hooks.slack.com/services/YOUR/WEBHOOK/URL"
+    channel: "#bthl-daas-alerts"
+    
+  # Email alerts
+  email_alerts:
+    enabled: false
+    critical_errors_only: true
+    
+  # Webhook notifications
+  webhooks:
+    enabled: false
+    urls:
+      - "https://your-webhook-endpoint.com/notify"
+
+# Development/Testing Configuration
+development:
+  # Test mode settings
+  test_mode: false
+  mock_data: false
+  
+  # Debug settings
+  verbose_logging: false
+  sql_echo: false
+  
+  # Development database
+  test_database:
+    host: localhost
+    port: 5433
+    database: bthl_healthcare_test
+    username: test_user
+    password: test_password
+
+# Metadata
+metadata:
+  version: "1.0.0"
+  environment: "production"  # development, staging, production
+  last_updated: "2024-01-01"
+  maintained_by: "BTHL DevOps Team"
