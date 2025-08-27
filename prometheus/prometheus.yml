@@ -1,0 +1,471 @@
+# ================================================================================
+# File: prometheus/prometheus.yml
+# BTHL Healthcare DaaS - Prometheus Monitoring Configuration
+# ================================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: 'bthl-healthcare-daas'
+    environment: 'production'
+
+# Alertmanager configuration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+# Load rules once and periodically evaluate them
+rule_files:
+  - "alerts.yml"
+  - "recording_rules.yml"
+
+# Scrape configurations
+scrape_configs:
+  # Prometheus self-monitoring
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+        labels:
+          service: 'prometheus'
+
+  # BTHL Dashboard metrics
+  - job_name: 'bthl-dashboard'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['web-dashboard:8266']
+        labels:
+          service: 'dashboard'
+          component: 'web'
+
+  # PostgreSQL exporter
+  - job_name: 'postgresql'
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+        labels:
+          service: 'database'
+          component: 'postgresql'
+
+  # Redis exporter
+  - job_name: 'redis'
+    static_configs:
+      - targets: ['redis-exporter:9121']
+        labels:
+          service: 'cache'
+          component: 'redis'
+
+  # Node exporter for system metrics
+  - job_name: 'node'
+    static_configs:
+      - targets: ['node-exporter:9100']
+        labels:
+          service: 'system'
+
+  # Custom BTHL metrics endpoint
+  - job_name: 'bthl-processor'
+    metrics_path: '/api/metrics'
+    static_configs:
+      - targets: ['processor:9200']
+        labels:
+          service: 'processor'
+          component: 'core'
+
+---
+# ================================================================================
+# File: prometheus/alerts.yml
+# Alert Rules Configuration
+# ================================================================================
+
+groups:
+  - name: bthl_healthcare_alerts
+    interval: 30s
+    rules:
+      # High Error Rate
+      - alert: HighErrorRate
+        expr: rate(bthl_processing_errors_total[5m]) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High error rate detected"
+          description: "Error rate is {{ $value | humanizePercentage }} (threshold: 5%)"
+
+      # Database Connection Issues
+      - alert: DatabaseDown
+        expr: up{job="postgresql"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL database is down"
+          description: "Database has been unreachable for 5 minutes"
+
+      # Disk Space
+      - alert: DiskSpaceWarning
+        expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low disk space"
+          description: "Only {{ $value | humanizePercentage }} disk space remaining"
+
+      # Memory Usage
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage"
+          description: "Memory usage is above 90% (current: {{ $value | humanizePercentage }})"
+
+      # Processing Queue Backup
+      - alert: QueueBackup
+        expr: bthl_queue_size > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Processing queue backing up"
+          description: "Queue size is {{ $value }} (threshold: 100)"
+
+      # Service Health
+      - alert: ServiceUnhealthy
+        expr: bthl_service_health == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.service }} is unhealthy"
+          description: "Service has been unhealthy for 5 minutes"
+
+---
+# ================================================================================
+# File: grafana/provisioning/datasources/prometheus.yml
+# Grafana Datasource Configuration
+# ================================================================================
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      timeInterval: "5s"
+      queryTimeout: "30s"
+      httpMethod: "POST"
+
+  - name: PostgreSQL
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    database: bthl_healthcare
+    user: bthl_user
+    secureJsonData:
+      password: bthl_password
+    jsonData:
+      sslmode: 'disable'
+      maxOpenConns: 0
+      maxIdleConns: 2
+      connMaxLifetime: 14400
+
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      maxLines: 1000
+
+---
+# ================================================================================
+# File: grafana/provisioning/dashboards/dashboard.yml
+# Grafana Dashboard Provisioning
+# ================================================================================
+
+apiVersion: 1
+
+providers:
+  - name: 'BTHL Healthcare DaaS'
+    orgId: 1
+    folder: 'BTHL'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
+
+---
+# ================================================================================
+# File: grafana/dashboards/bthl-overview.json
+# Main Dashboard Configuration (excerpt)
+# ================================================================================
+
+{
+  "dashboard": {
+    "title": "BTHL Healthcare DaaS - System Overview",
+    "uid": "bthl-overview",
+    "timezone": "browser",
+    "refresh": "10s",
+    "panels": [
+      {
+        "id": 1,
+        "title": "Files Processed",
+        "type": "stat",
+        "gridPos": {"h": 8, "w": 6, "x": 0, "y": 0},
+        "targets": [
+          {
+            "expr": "bthl_files_processed_total",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 2,
+        "title": "Processing Rate",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 6, "y": 0},
+        "targets": [
+          {
+            "expr": "rate(bthl_files_processed_total[5m])",
+            "refId": "A",
+            "legendFormat": "Files/sec"
+          }
+        ]
+      },
+      {
+        "id": 3,
+        "title": "Error Rate",
+        "type": "gauge",
+        "gridPos": {"h": 8, "w": 6, "x": 18, "y": 0},
+        "targets": [
+          {
+            "expr": "rate(bthl_processing_errors_total[5m]) * 100",
+            "refId": "A"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "thresholds": {
+              "steps": [
+                {"color": "green", "value": 0},
+                {"color": "yellow", "value": 2},
+                {"color": "red", "value": 5}
+              ]
+            },
+            "unit": "percent"
+          }
+        }
+      },
+      {
+        "id": 4,
+        "title": "System Health",
+        "type": "heatmap",
+        "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8},
+        "targets": [
+          {
+            "expr": "bthl_component_health",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 5,
+        "title": "Database Metrics",
+        "type": "row",
+        "gridPos": {"h": 1, "w": 24, "x": 0, "y": 16},
+        "collapsed": false
+      },
+      {
+        "id": 6,
+        "title": "Active Database Connections",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 17},
+        "targets": [
+          {
+            "expr": "pg_stat_database_numbackends{datname=\"bthl_healthcare\"}",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 7,
+        "title": "Database Size",
+        "type": "stat",
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 17},
+        "targets": [
+          {
+            "expr": "pg_database_size_bytes{datname=\"bthl_healthcare\"} / 1024 / 1024 / 1024",
+            "refId": "A"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "GB"
+          }
+        }
+      }
+    ]
+  }
+}
+
+---
+# ================================================================================
+# File: docker-compose.monitoring.yml
+# Additional monitoring services for Docker Compose
+# ================================================================================
+
+version: '3.9'
+
+services:
+  # PostgreSQL Exporter
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: bthl-postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: "postgresql://bthl_user:bthl_password@postgres:5432/bthl_healthcare?sslmode=disable"
+    ports:
+      - "9187:9187"
+    networks:
+      - bthl-network
+    depends_on:
+      - postgres
+
+  # Redis Exporter
+  redis-exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: bthl-redis-exporter
+    environment:
+      REDIS_ADDR: "redis:6379"
+    ports:
+      - "9121:9121"
+    networks:
+      - bthl-network
+    depends_on:
+      - redis
+
+  # Node Exporter
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: bthl-node-exporter
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.rootfs=/rootfs'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    ports:
+      - "9100:9100"
+    networks:
+      - bthl-network
+
+  # Alertmanager
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: bthl-alertmanager
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml
+      - alertmanager_data:/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    ports:
+      - "9093:9093"
+    networks:
+      - bthl-network
+
+  # Loki for log aggregation
+  loki:
+    image: grafana/loki:latest
+    container_name: bthl-loki
+    ports:
+      - "3100:3100"
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - bthl-network
+
+  # Promtail for log shipping
+  promtail:
+    image: grafana/promtail:latest
+    container_name: bthl-promtail
+    volumes:
+      - ./logs:/var/log/bthl:ro
+      - ./promtail/promtail.yml:/etc/promtail/config.yml
+    command: -config.file=/etc/promtail/config.yml
+    networks:
+      - bthl-network
+
+volumes:
+  alertmanager_data:
+    driver: local
+
+---
+# ================================================================================
+# File: alertmanager/alertmanager.yml
+# Alertmanager Configuration
+# ================================================================================
+
+global:
+  resolve_timeout: 5m
+  smtp_from: 'alerts@bthlcorp.com'
+  smtp_smarthost: 'smtp.gmail.com:587'
+  smtp_auth_username: 'alerts@bthlcorp.com'
+  smtp_auth_password: 'your-password'
+
+route:
+  group_by: ['alertname', 'cluster', 'service']
+  group_wait: 10s
+  group_interval: 10s
+  repeat_interval: 1h
+  receiver: 'default'
+  
+  routes:
+    - match:
+        severity: critical
+      receiver: 'critical'
+      continue: true
+    
+    - match:
+        severity: warning
+      receiver: 'warning'
+      continue: true
+
+receivers:
+  - name: 'default'
+    email_configs:
+      - to: 'dev-team@bthlcorp.com'
+        send_resolved: true
+
+  - name: 'critical'
+    email_configs:
+      - to: 'oncall@bthlcorp.com'
+        send_resolved: true
+    slack_configs:
+      - api_url: 'YOUR_SLACK_WEBHOOK_URL'
+        channel: '#alerts-critical'
+        title: 'Critical Alert'
+        text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ end }}'
+
+  - name: 'warning'
+    slack_configs:
+      - api_url: 'YOUR_SLACK_WEBHOOK_URL'
+        channel: '#alerts-warning'
+        title: 'Warning Alert'
+        text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ end }}'
+
+inhibit_rules:
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['alertname', 'cluster', 'service']
