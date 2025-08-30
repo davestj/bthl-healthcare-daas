@@ -1,26 +1,587 @@
-# You can override the included template(s) by including variable overrides
-# SAST customization: https://docs.gitlab.com/ee/user/application_security/sast/#customizing-the-sast-settings
-# Secret Detection customization: https://docs.gitlab.com/user/application_security/secret_detection/pipeline/configure
-# Dependency Scanning customization: https://docs.gitlab.com/ee/user/application_security/dependency_scanning/#customizing-the-dependency-scanning-settings
-# Container Scanning customization: https://docs.gitlab.com/ee/user/application_security/container_scanning/#customizing-the-container-scanning-settings
-# Note that environment variables can be set in several places
-# See https://docs.gitlab.com/ee/ci/variables/#cicd-variable-precedence
+# ================================================================================
+# BTHL Healthcare DaaS - GitLab CI/CD Pipeline
+# File: .gitlab-ci.yml
+# Repository: git@git.casterclub.local:bthl/bthl-healthcare-daas.git
+# 
+# Description: Automated CI/CD pipeline for GitLab self-hosted instance
+# Includes testing, security scanning, building, and deployment stages
+# ================================================================================
+
+# Define pipeline stages
 stages:
-- build
-- test
-- deploy
-- review
-- dast
-- staging
-- canary
-- production
-- incremental rollout 10%
-- incremental rollout 25%
-- incremental rollout 50%
-- incremental rollout 100%
-- performance
-- cleanup
-sast:
+  - build
+  - test
+  - security
+  - quality
+  - package
+  - deploy
+  - notify
+
+# Global variables
+variables:
+  PYTHON_VERSION: "3.11"
+  POSTGRES_VERSION: "16"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_BUILDKIT: 1
+  FF_USE_FASTZIP: "true"
+  ARTIFACT_COMPRESSION_LEVEL: "fast"
+  CACHE_COMPRESSION_LEVEL: "fast"
+
+# Cache configuration
+cache:
+  key: "$CI_COMMIT_REF_SLUG-python"
+  paths:
+    - .cache/pip
+    - venv/
+    - node_modules/
+
+# Default before script
+before_script:
+  - echo "Starting CI/CD Pipeline for BTHL Healthcare DaaS"
+  - echo "Branch:" $CI_COMMIT_REF_NAME
+  - echo "Commit:" $CI_COMMIT_SHA
+
+# ================================================================================
+# Build Stage
+# ================================================================================
+
+build:dependencies:
+  stage: build
+  image: python:${PYTHON_VERSION}-slim
+  script:
+    - echo "Installing Python dependencies..."
+    - python -m pip install --upgrade pip
+    - pip install virtualenv
+    - virtualenv venv
+    - source venv/bin/activate
+    - pip install -r requirements.txt
+    - pip install -r requirements-dev.txt
+    - echo "Dependencies installed successfully"
+  artifacts:
+    paths:
+      - venv/
+    expire_in: 1 day
+  cache:
+    policy: push
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+# ================================================================================
+# Test Stage
+# ================================================================================
+
+test:lint:
   stage: test
-include:
-- template: Auto-DevOps.gitlab-ci.yml
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - source venv/bin/activate
+    - echo "Running code linting..."
+    - black --check --line-length 100 .
+    - flake8 . --max-line-length=100 --exclude=venv,__pycache__
+    - pylint bthl*.py --fail-under=8.0
+  allow_failure: false
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+test:unit:
+  stage: test
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - source venv/bin/activate
+    - echo "Running unit tests..."
+    - pytest tests/unit/ \
+        --cov=. \
+        --cov-report=xml \
+        --cov-report=html \
+        --cov-report=term \
+        --junitxml=junit-report.xml \
+        -v
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  artifacts:
+    reports:
+      junit: junit-report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - htmlcov/
+      - coverage.xml
+    expire_in: 1 week
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+test:integration:
+  stage: test
+  image: python:${PYTHON_VERSION}-slim
+  services:
+    - postgres:${POSTGRES_VERSION}
+  variables:
+    POSTGRES_DB: bthl_healthcare_test
+    POSTGRES_USER: bthl_user
+    POSTGRES_PASSWORD: bthl_password
+    DATABASE_URL: "postgresql://bthl_user:bthl_password@postgres:5432/bthl_healthcare_test"
+  dependencies:
+    - build:dependencies
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y postgresql-client
+  script:
+    - source venv/bin/activate
+    - echo "Waiting for PostgreSQL..."
+    - until pg_isready -h postgres -p 5432 -U bthl_user; do sleep 1; done
+    - echo "Running integration tests..."
+    - pytest tests/integration/ --timeout=600 -v
+    - echo "Testing sample data generation..."
+    - python bthl-daas-generate-sample-spreadsheets.py \
+        --output-dir=/tmp/test_data \
+        --num-files=3 \
+        --rows-per-file=5
+    - echo "Testing spreadsheet combination..."
+    - python bthl-daas-combine-spreadsheets.py \
+        --spreadsheets="['/tmp/test_data/*.xlsx']" \
+        --outputfilename="/tmp/combined.xlsx" \
+        --dry-run=true
+  artifacts:
+    paths:
+      - /tmp/test_data/
+      - /tmp/combined.xlsx
+    expire_in: 1 day
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+test:performance:
+  stage: test
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - source venv/bin/activate
+    - echo "Running performance tests..."
+    - pip install pytest-benchmark locust
+    - pytest tests/performance/ \
+        --benchmark-only \
+        --benchmark-json=benchmark-results.json
+  artifacts:
+    paths:
+      - benchmark-results.json
+    expire_in: 1 week
+  only:
+    - dev
+    - main
+  when: manual
+  tags:
+    - docker
+
+# ================================================================================
+# Security Stage
+# ================================================================================
+
+security:bandit:
+  stage: security
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - source venv/bin/activate
+    - echo "Running Bandit security scan..."
+    - pip install bandit
+    - bandit -r . -x '/test/,/venv/' -f json -o bandit-report.json
+    - bandit -r . -x '/test/,/venv/' -f txt
+  artifacts:
+    paths:
+      - bandit-report.json
+    expire_in: 1 month
+  allow_failure: true
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+security:safety:
+  stage: security
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - source venv/bin/activate
+    - echo "Checking for known security vulnerabilities..."
+    - pip install safety
+    - safety check --json > safety-report.json || true
+    - safety check
+  artifacts:
+    paths:
+      - safety-report.json
+    expire_in: 1 month
+  allow_failure: true
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+security:trivy:
+  stage: security
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - echo "Running Trivy security scan..."
+    - trivy fs --severity HIGH,CRITICAL --no-progress --format json -o trivy-report.json .
+    - trivy fs --severity HIGH,CRITICAL --no-progress .
+  artifacts:
+    paths:
+      - trivy-report.json
+    expire_in: 1 month
+  allow_failure: true
+  only:
+    - dev
+    - main
+  tags:
+    - docker
+
+security:secrets:
+  stage: security
+  image: python:${PYTHON_VERSION}-slim
+  script:
+    - echo "Scanning for secrets and credentials..."
+    - pip install detect-secrets
+    - detect-secrets scan --all-files --force-use-all-plugins > secrets-baseline.json
+    - detect-secrets audit secrets-baseline.json || true
+  artifacts:
+    paths:
+      - secrets-baseline.json
+    expire_in: 1 month
+  allow_failure: true
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+# ================================================================================
+# Quality Stage
+# ================================================================================
+
+quality:sonarqube:
+  stage: quality
+  image:
+    name: sonarsource/sonar-scanner-cli:latest
+    entrypoint: [""]
+  variables:
+    SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+    GIT_DEPTH: "0"
+  script:
+    - sonar-scanner \
+        -Dsonar.projectKey=bthl-healthcare-daas \
+        -Dsonar.sources=. \
+        -Dsonar.host.url=${SONAR_HOST_URL} \
+        -Dsonar.login=${SONAR_TOKEN} \
+        -Dsonar.python.coverage.reportPaths=coverage.xml \
+        -Dsonar.python.xunit.reportPath=junit-report.xml
+  dependencies:
+    - test:unit
+  allow_failure: true
+  only:
+    - dev
+    - main
+  tags:
+    - docker
+
+quality:type-check:
+  stage: quality
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - source venv/bin/activate
+    - echo "Running MyPy type checking..."
+    - pip install mypy types-PyYAML types-requests
+    - mypy . --ignore-missing-imports --html-report mypy-report
+  artifacts:
+    paths:
+      - mypy-report/
+    expire_in: 1 week
+  allow_failure: true
+  only:
+    - dev
+    - main
+    - merge_requests
+  tags:
+    - docker
+
+# ================================================================================
+# Package Stage
+# ================================================================================
+
+package:docker:
+  stage: package
+  image: docker:latest
+  services:
+    - docker:dind
+  before_script:
+    - docker info
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin $CI_REGISTRY
+  script:
+    - echo "Building Docker image..."
+    - docker build \
+        --build-arg PYTHON_VERSION=${PYTHON_VERSION} \
+        --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+        --build-arg VCS_REF=$CI_COMMIT_SHA \
+        --build-arg VERSION=$CI_COMMIT_REF_NAME \
+        -t $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG \
+        -t $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA \
+        .
+    - echo "Pushing Docker image to registry..."
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+    - |
+      if [ "$CI_COMMIT_REF_NAME" == "main" ]; then
+        docker tag $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE:latest
+        docker push $CI_REGISTRY_IMAGE:latest
+      fi
+  only:
+    - dev
+    - main
+  tags:
+    - docker
+
+package:artifacts:
+  stage: package
+  image: python:${PYTHON_VERSION}-slim
+  dependencies:
+    - build:dependencies
+  script:
+    - echo "Creating distribution package..."
+    - apt-get update && apt-get install -y zip
+    - mkdir -p dist
+    - zip -r dist/bthl-healthcare-daas-${CI_COMMIT_REF_NAME}-${CI_COMMIT_SHORT_SHA}.zip \
+        bthl*.py \
+        requirements.txt \
+        db-config.yaml \
+        scripts/ \
+        templates/ \
+        README.md \
+        LICENSE.md
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 month
+  only:
+    - tags
+    - main
+  tags:
+    - docker
+
+# ================================================================================
+# Deploy Stage
+# ================================================================================
+
+deploy:development:
+  stage: deploy
+  image: alpine:latest
+  environment:
+    name: development
+    url: https://dev.bthl-healthcare-daas.local
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$DEV_DEPLOY_KEY" | ssh-add -
+    - mkdir -p ~/.ssh
+    - echo "$DEV_HOST_KEY" >> ~/.ssh/known_hosts
+  script:
+    - echo "Deploying to development environment..."
+    - ssh $DEV_DEPLOY_USER@$DEV_DEPLOY_HOST \
+        "cd /var/www/bthlcorp.com/bthl-healthcare-daas && \
+         git pull origin dev && \
+         source venv/bin/activate && \
+         pip install -r requirements.txt && \
+         sudo systemctl restart bthl-healthcare-daas"
+  only:
+    - dev
+  when: manual
+  tags:
+    - deployment
+
+deploy:staging:
+  stage: deploy
+  image: alpine:latest
+  environment:
+    name: staging
+    url: https://staging.bthl-healthcare-daas.local
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$STAGING_DEPLOY_KEY" | ssh-add -
+    - mkdir -p ~/.ssh
+    - echo "$STAGING_HOST_KEY" >> ~/.ssh/known_hosts
+  script:
+    - echo "Deploying to staging environment..."
+    - ssh $STAGING_DEPLOY_USER@$STAGING_DEPLOY_HOST \
+        "cd /var/www/bthlcorp.com/bthl-healthcare-daas && \
+         git pull origin main && \
+         docker-compose -f docker-compose.staging.yml up -d --build"
+  only:
+    - main
+  when: manual
+  tags:
+    - deployment
+
+deploy:production:
+  stage: deploy
+  image: alpine:latest
+  environment:
+    name: production
+    url: https://bthl-healthcare-daas.com
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$PROD_DEPLOY_KEY" | ssh-add -
+    - mkdir -p ~/.ssh
+    - echo "$PROD_HOST_KEY" >> ~/.ssh/known_hosts
+  script:
+    - echo "Deploying to production environment..."
+    - ssh $PROD_DEPLOY_USER@$PROD_DEPLOY_HOST \
+        "cd /var/www/bthlcorp.com/bthl-healthcare-daas && \
+         git pull origin main && \
+         docker-compose -f docker-compose.prod.yml up -d --build && \
+         docker system prune -f"
+  only:
+    - tags
+  when: manual
+  tags:
+    - deployment
+
+# ================================================================================
+# Notification Stage
+# ================================================================================
+
+notify:slack:
+  stage: notify
+  image: alpine:latest
+  dependencies: []
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      if [ "$CI_PIPELINE_STATUS" == "success" ]; then
+        STATUS_EMOJI=":white_check_mark:"
+        STATUS_COLOR="good"
+      else
+        STATUS_EMOJI=":x:"
+        STATUS_COLOR="danger"
+      fi
+    - |
+      curl -X POST $SLACK_WEBHOOK_URL \
+        -H 'Content-Type: application/json' \
+        -d '{
+          "attachments": [{
+            "color": "'$STATUS_COLOR'",
+            "title": "BTHL Healthcare DaaS - Pipeline '$CI_PIPELINE_STATUS'",
+            "text": "'$STATUS_EMOJI' Pipeline #'$CI_PIPELINE_ID' for branch '$CI_COMMIT_REF_NAME'",
+            "fields": [
+              {"title": "Project", "value": "'$CI_PROJECT_NAME'", "short": true},
+              {"title": "Branch", "value": "'$CI_COMMIT_REF_NAME'", "short": true},
+              {"title": "Commit", "value": "'$CI_COMMIT_SHORT_SHA'", "short": true},
+              {"title": "Author", "value": "'$GITLAB_USER_NAME'", "short": true}
+            ],
+            "footer": "GitLab CI",
+            "footer_icon": "https://about.gitlab.com/images/press/logo/png/gitlab-icon-rgb.png",
+            "ts": '$(date +%s)'
+          }]
+        }'
+  when: always
+  only:
+    - dev
+    - main
+  tags:
+    - docker
+
+notify:email:
+  stage: notify
+  image: alpine:latest
+  dependencies: []
+  script:
+    - apk add --no-cache mailx
+    - |
+      echo "Pipeline ${CI_PIPELINE_STATUS} for BTHL Healthcare DaaS
+      
+      Project: ${CI_PROJECT_NAME}
+      Branch: ${CI_COMMIT_REF_NAME}
+      Commit: ${CI_COMMIT_SHA}
+      Author: ${GITLAB_USER_NAME}
+      
+      View pipeline: ${CI_PIPELINE_URL}" | \
+      mail -s "CI/CD Pipeline ${CI_PIPELINE_STATUS} - BTHL Healthcare DaaS" \
+        -r ci-cd@bthlcorp.com \
+        dev-team@bthlcorp.com
+  when: on_failure
+  only:
+    - main
+  tags:
+    - docker
+
+# ================================================================================
+# Scheduled Jobs
+# ================================================================================
+
+security:weekly-scan:
+  stage: security
+  image: python:${PYTHON_VERSION}-slim
+  script:
+    - echo "Running weekly comprehensive security scan..."
+    - pip install safety bandit
+    - safety check
+    - bandit -r . -x '/test/,/venv/'
+  only:
+    - schedules
+  tags:
+    - docker
+
+backup:database:
+  stage: deploy
+  image: postgres:${POSTGRES_VERSION}
+  script:
+    - echo "Backing up production database..."
+    - PGPASSWORD=$PROD_DB_PASSWORD pg_dump \
+        -h $PROD_DB_HOST \
+        -U $PROD_DB_USER \
+        -d bthl_healthcare \
+        -f backup-$(date +%Y%m%d-%H%M%S).sql
+  artifacts:
+    paths:
+      - backup-*.sql
+    expire_in: 30 days
+  only:
+    - schedules
+  tags:
+    - docker
+
+# ================================================================================
+# End of GitLab CI/CD Pipeline Configuration
+# ================================================================================
